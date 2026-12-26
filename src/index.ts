@@ -32,6 +32,7 @@ export {
 export type { ChildIndex } from "./octree-math.js";
 
 export type { AttributeRole, PointAttribute } from "./attributes.js";
+export { DEFAULT_IDLE_TIMEOUT_MS, createTransport } from "./transport.js";
 export type {
   FetchLike,
   PointCloudTransport,
