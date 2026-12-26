@@ -396,4 +396,99 @@ describe("createPagedOctree", () => {
     expect(aborted).toBe(true);
     t.dispose(); // idempotent
   });
+
+  describe("never leaves a node stuck", () => {
+    /** A root whose page answers only when the test says so. */
+    function gated() {
+      const calls: {
+        signal: AbortSignal;
+        resolve: (p: OctreePage<Payload, Ref>) => void;
+        reject: (e: unknown) => void;
+      }[] = [];
+      let clock = 0;
+      const { t } = tree({}, {
+        loadPage: (_ref, signal) =>
+          new Promise((resolve, reject) => {
+            calls.push({ signal, resolve, reject });
+            signal.addEventListener("abort", () => reject(signal.reason));
+          }),
+        now: () => clock,
+        retryDelayMs: () => 100,
+      });
+      return { t, calls, advance: (ms: number) => { clock += ms; } };
+    }
+
+    it("an aborted expansion can be asked for again", async () => {
+      const { t, calls } = gated();
+      const c = new AbortController();
+      const first = t.expand(t.root, { signal: c.signal });
+      c.abort();
+      await expect(first).rejects.toMatchObject({ name: "AbortError" });
+      expect(calls[0]!.signal.aborted).toBe(true);
+
+      t.requestExpand(t.root);
+      expect(calls.length).toBe(2);
+      calls[1]!.resolve(page([[0, 0, 0, 0, 7]]));
+      await vi.waitFor(() => expect(t.root.numPoints).toBe(7));
+    });
+
+    it("a timeout from the transport backs off instead of sticking", async () => {
+      const { t, calls, advance } = gated();
+      const first = t.expand(t.root);
+      calls[0]!.reject(new DOMException("slow", "TimeoutError"));
+      await expect(first).rejects.toThrow();
+
+      t.requestExpand(t.root);
+      expect(calls.length).toBe(1); // inside the window
+      advance(100);
+      t.requestExpand(t.root);
+      expect(calls.length).toBe(2);
+    });
+
+    it("one caller aborting does not cancel or delay another", async () => {
+      const { t, calls } = gated();
+      const c = new AbortController();
+      const quitter = t.expand(t.root, { signal: c.signal });
+      const stayer = t.expand(t.root);
+      c.abort();
+      await expect(quitter).rejects.toMatchObject({ name: "AbortError" });
+      expect(calls[0]!.signal.aborted).toBe(false);
+      calls[0]!.resolve(page([[0, 0, 0, 0, 7]]));
+      await stayer;
+      expect(t.root.numPoints).toBe(7);
+      expect(calls.length).toBe(1);
+    });
+
+    it("an already-aborted signal never issues a request", async () => {
+      const { t, calls } = gated();
+      await expect(
+        t.expand(t.root, { signal: AbortSignal.abort() }),
+      ).rejects.toMatchObject({ name: "AbortError" });
+      expect(calls.length).toBe(0);
+    });
+
+    it("a shared failure costs one attempt, not one per caller", async () => {
+      const { t, calls, advance } = gated();
+      const all = Promise.allSettled([t.expand(t.root), t.expand(t.root), t.expand(t.root)]);
+      calls[0]!.reject(new Error("boom"));
+      await all;
+      advance(100);
+      t.requestExpand(t.root);
+      expect(calls.length).toBe(2);
+    });
+
+    it("dispose rejects a page still waiting for a slot", async () => {
+      const { t } = tree(
+        { root: page([], [[1, 0, 0, 0, "a"], [1, 1, 0, 0, "b"]]) },
+        { maxConcurrentPageRequests: 1 },
+      );
+      await t.expand(t.root);
+      const both = Promise.allSettled([
+        t.expand(t.nodeByKey("1-0-0-0")!),
+        t.expand(t.nodeByKey("1-1-0-0")!),
+      ]);
+      t.dispose();
+      expect((await both).map((r) => r.status)).toEqual(["rejected", "rejected"]);
+    });
+  });
 });

@@ -252,9 +252,10 @@ function makeChild<P>(
 interface InFlight<P, R> {
   readonly controller: AbortController;
   readonly promise: Promise<OctreePage<P, R>>;
-  refs: number;
-  queued: boolean;
-  start?: () => void;
+  readonly reject: (reason: unknown) => void;
+  readonly start: () => void;
+  /** Callers waiting, per node: one page can be the page of several nodes. */
+  readonly waiters: Map<Node<P>, number>;
 }
 
 class Tree<P, R> implements PagedOctree<P> {
@@ -340,7 +341,7 @@ class Tree<P, R> implements PagedOctree<P> {
    * warned.
    */
   private ensureNode(k: OctreeKey): Node<P> | undefined {
-    if (k.level < 0 || k.level > this.maxDepth) {
+    if (!Number.isInteger(k.level) || k.level < 0 || k.level > this.maxDepth) {
       this.warn(
         "hierarchy-depth-exceeded",
         keyOf(k),
@@ -370,9 +371,10 @@ class Tree<P, R> implements PagedOctree<P> {
 
     const parent = this.ensureNode({
       level: k.level - 1,
-      x: k.x >> 1,
-      y: k.y >> 1,
-      z: k.z >> 1,
+      // Not `>> 1`: at level 32 a cell no longer fits a signed 32-bit integer.
+      x: Math.floor(k.x / 2),
+      y: Math.floor(k.y / 2),
+      z: Math.floor(k.z / 2),
     });
     if (parent === undefined) return undefined;
     if (this.nodeList.length >= this.maxNodes) {
@@ -518,6 +520,18 @@ class Tree<P, R> implements PagedOctree<P> {
     return node.childMask !== undefined;
   }
 
+  /**
+   * Fetch and apply the page that describes this node's children.
+   *
+   * EVERY EXIT LEAVES THE NODE ASKABLE. `requestExpand` skips a node that is
+   * `"expanding"`, so a path out of here that forgets to reset the state hides
+   * the whole subtree for the life of the tree — a hole that never fills.
+   *
+   * An abort by the caller, or by `dispose`, rejects with an `AbortError` and
+   * costs the node nothing. Anything else is a failure and backs off, a
+   * `TimeoutError` out of the caller's own `fetch` included: nobody here asked
+   * for that one, so it is the network being slow and not a cancellation.
+   */
   async expand(
     node: PointCloudNode,
     options: { readonly signal?: AbortSignal } = {},
@@ -530,6 +544,9 @@ class Tree<P, R> implements PagedOctree<P> {
           `to this hierarchy.`,
       );
     }
+    const signal = options.signal;
+    if (this.disposed) throw abortError();
+    if (signal?.aborted) throw abortReason(signal);
     if (node.state === "failed") {
       if (!this.retryDue(node)) throw node.failure!.error;
       node.state = "unexpanded";
@@ -547,71 +564,90 @@ class Tree<P, R> implements PagedOctree<P> {
     if (entry === undefined) {
       entry = this.startPage(ref);
       this.inFlight.set(ref, entry);
-    } else {
-      entry.refs++;
     }
+    entry.waiters.set(node, (entry.waiters.get(node) ?? 0) + 1);
     node.state = "expanding";
 
-    const onAbort = () => {
-      if (--entry!.refs <= 0) entry!.controller.abort();
-    };
-    options.signal?.addEventListener("abort", onAbort, { once: true });
-
     try {
-      const page = await entry.promise;
-      if (this.disposed) return node;
-      this.applyPage(node, page);
+      const page = await raceAbort(entry.promise, signal);
+      // Two callers can wait on one node, and the first to wake applies the
+      // page. Applying it again would reset links that have since expanded.
+      if (node.childMask === undefined) this.applyPage(node, page);
       return node;
     } catch (error) {
-      if (isAbort(error)) throw error;
-      this.recordFailure(node, error, false);
-      throw node.failure!.error;
+      if (signal?.aborted || entry.controller.signal.aborted) throw error;
+      // Once per request, not once per waiter: three callers sharing one
+      // failure would otherwise burn all three attempts at once.
+      if (node.state === "expanding") this.recordFailure(node, error, false);
+      throw node.failure?.error ?? error;
     } finally {
-      options.signal?.removeEventListener("abort", onAbort);
-      this.inFlight.delete(ref);
+      this.release(ref, entry, node);
     }
+  }
+
+  /** Drop one waiter; the last one out cancels a request nobody wants. */
+  private release(ref: R, entry: InFlight<P, R>, node: Node<P>): void {
+    const left = (entry.waiters.get(node) ?? 1) - 1;
+    if (left > 0) {
+      entry.waiters.set(node, left);
+      return;
+    }
+    entry.waiters.delete(node);
+    if (node.state === "expanding") node.state = "unexpanded";
+    if (entry.waiters.size > 0) return;
+
+    // Compared, not deleted blindly: a retry may already own this ref.
+    if (this.inFlight.get(ref) === entry) this.inFlight.delete(ref);
+    const queued = this.queue.indexOf(entry);
+    if (queued >= 0) this.queue.splice(queued, 1);
+    entry.controller.abort();
   }
 
   private startPage(ref: R): InFlight<P, R> {
     const controller = new AbortController();
+    let resolve!: (page: OctreePage<P, R>) => void;
+    let reject!: (reason: unknown) => void;
+    const promise = new Promise<OctreePage<P, R>>((res, rej) => {
+      resolve = res;
+      reject = rej;
+    });
+    // Every waiter may have aborted by the time this rejects, and a rejection
+    // with nobody left to hear it must not surface as unhandled.
+    promise.catch(() => undefined);
+
+    const start = (): void => {
+      this.active++;
+      let load: Promise<OctreePage<P, R>>;
+      try {
+        load = this.options.loadPage(ref, controller.signal);
+      } catch (error) {
+        load = Promise.reject(error);
+      }
+      void load
+        .then((page) => {
+          this.pagesLoaded++;
+          resolve(page);
+        }, reject)
+        .finally(() => {
+          this.active--;
+          this.pump();
+        });
+    };
     const entry: InFlight<P, R> = {
       controller,
-      refs: 1,
-      queued: true,
-      promise: undefined as unknown as Promise<OctreePage<P, R>>,
+      promise,
+      reject,
+      start,
+      waiters: new Map(),
     };
-    const max = this.options.maxConcurrentPageRequests ?? DEFAULT_MAX_CONCURRENT;
-    (entry as { promise: Promise<OctreePage<P, R>> }).promise = new Promise<
-      OctreePage<P, R>
-    >((resolve, reject) => {
-      const run = () => {
-        entry.queued = false;
-        this.active++;
-        this.options
-          .loadPage(ref, controller.signal)
-          .then((page) => {
-            this.pagesLoaded++;
-            resolve(page);
-          }, reject)
-          .finally(() => {
-            this.active--;
-            this.pump();
-          });
-      };
-      entry.start = run;
-      if (this.active < max) run();
-      else this.queue.push(entry);
-    });
+    this.queue.push(entry);
+    this.pump();
     return entry;
   }
 
   private pump(): void {
     const max = this.options.maxConcurrentPageRequests ?? DEFAULT_MAX_CONCURRENT;
-    while (this.active < max && this.queue.length > 0) {
-      const next = this.queue.shift()!;
-      if (!next.queued) continue;
-      next.start?.();
-    }
+    while (this.active < max && this.queue.length > 0) this.queue.shift()!.start();
   }
 
   /**
@@ -619,7 +655,7 @@ class Tree<P, R> implements PagedOctree<P> {
    * loop that asks every frame does not become a request storm.
    */
   requestExpand(node: PointCloudNode, signal?: AbortSignal): void {
-    if (node.childMask !== undefined) return;
+    if (this.disposed || node.childMask !== undefined) return;
     if (!this.ours(node)) return;
     if (node.state === "expanding") return;
     if (node.state === "failed" && !this.retryDue(node)) return;
@@ -656,9 +692,13 @@ class Tree<P, R> implements PagedOctree<P> {
   dispose(): void {
     if (this.disposed) return;
     this.disposed = true;
-    for (const entry of this.inFlight.values()) entry.controller.abort();
-    this.inFlight.clear();
     this.queue.length = 0;
+    for (const entry of this.inFlight.values()) {
+      entry.controller.abort();
+      // Rejected here too: a queued page never started, so nothing else will.
+      entry.reject(abortError());
+    }
+    this.inFlight.clear();
   }
 }
 
@@ -666,11 +706,27 @@ function keyOf(k: OctreeKey): string {
   return `${k.level}-${k.x}-${k.y}-${k.z}`;
 }
 
-function isAbort(error: unknown): boolean {
-  return (
-    error instanceof Error &&
-    (error.name === "AbortError" || error.name === "TimeoutError")
-  );
+function abortError(): DOMException {
+  return new DOMException("The operation was aborted.", "AbortError");
+}
+
+function abortReason(signal: AbortSignal): unknown {
+  return signal.reason ?? abortError();
+}
+
+/** Wait for a shared promise, but only as long as this caller still cares. */
+function raceAbort<T>(
+  promise: Promise<T>,
+  signal: AbortSignal | undefined,
+): Promise<T> {
+  if (signal === undefined) return promise;
+  return new Promise<T>((resolve, reject) => {
+    const onAbort = (): void => reject(abortReason(signal));
+    signal.addEventListener("abort", onAbort, { once: true });
+    promise.then(resolve, reject).finally(() => {
+      signal.removeEventListener("abort", onAbort);
+    });
+  });
 }
 
 /**
