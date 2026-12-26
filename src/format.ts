@@ -18,6 +18,18 @@ export interface LoadSourceOptions extends PointCloudTransportOptions {
    * source — later hierarchy and point requests take their own signals.
    */
   readonly signal?: AbortSignal;
+  /**
+   * Only the points whose GPS time falls in `[start, end]`, inclusive, in the
+   * file's own time units.
+   *
+   * A property of the LOADED cloud rather than of the view: the driver prunes
+   * the tree with it (a COPC with a temporal index never fetches a node that
+   * misses the window) and its reader drops the points outside it, so the
+   * renderer, the LOD budget and every rasteriser see a smaller cloud and need
+   * to know nothing. Changing it means loading again. A driver that cannot
+   * filter by time ignores it.
+   */
+  readonly timeWindow?: readonly [number, number];
 }
 
 /**
