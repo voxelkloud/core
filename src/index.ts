@@ -5,7 +5,10 @@
 // themselves in these types, which is what lets @voxelkloud/view be written
 // against the contract instead of against one format. The Potree v2 schema
 // itself lives in @voxelkloud/format-potree.
-export const VOXELKLOUD_CORE_VERSION = "0.0.0";
+declare const __VERSION__: string;
+/** This package's version, written in by the build. */
+export const VOXELKLOUD_CORE_VERSION: string =
+  typeof __VERSION__ === "undefined" ? "0.0.0-dev" : __VERSION__;
 
 export {
   POINT_ATTRIBUTE_TYPE_SIZE,
